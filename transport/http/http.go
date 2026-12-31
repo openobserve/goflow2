@@ -41,6 +41,9 @@ func (d *HTTPDriver) Prepare() error {
 func (d *HTTPDriver) Init() error {
 	d.q = make(chan bool, 1)
 	d.batchData = make([]map[string]interface{}, 0, d.batchSize)
+	if d.lock == nil {
+		d.lock = &sync.RWMutex{}
+	}
 	return nil
 }
 
@@ -50,50 +53,53 @@ func (d *HTTPDriver) Send(key, data []byte) error {
 	if err != nil {
 		return err
 	}
+
+	d.lock.Lock()
 	d.batchData = append(d.batchData, batchData)
-	if len(d.batchData) >= d.batchSize {
-		jsonData, err := json.Marshal(d.batchData)
+	if len(d.batchData) < d.batchSize {
+		d.lock.Unlock()
+		return nil
+	}
+
+	batch := make([]map[string]interface{}, len(d.batchData))
+	copy(batch, d.batchData)
+	d.batchData = d.batchData[:0]
+	d.lock.Unlock()
+
+	jsonData, err := json.Marshal(batch)
+	if err != nil {
+		return err
+	}
+
+	maxRetries := 3
+	delay := time.Millisecond * 500 // initial delay
+	client := &http.Client{}
+
+	for i := 0; i < maxRetries; i++ {
+		req, err := http.NewRequest("POST", d.httpDestination, bytes.NewBuffer(jsonData))
 		if err != nil {
 			return err
 		}
 
-		maxRetries := 3
-		delay := time.Millisecond * 500 // initial delay
+		req.Header.Set("Content-Type", "application/json")
+		if d.httpAuthHeader != "" {
+			req.Header.Set(d.httpAuthHeader, d.httpAuthCredentials)
+		}
 
-		var wg sync.WaitGroup
-		wg.Add(1)
-
-		go func() {
-			defer wg.Done()
-
-			for i := 0; i < maxRetries; i++ {
-				req, err := http.NewRequest("POST", d.httpDestination, bytes.NewBuffer(jsonData))
-				if err != nil {
-					return
-				}
-
-				req.Header.Set("Content-Type", "application/json")
-				req.Header.Set(d.httpAuthHeader, d.httpAuthCredentials)
-
-				client := &http.Client{}
-				resp, err := client.Do(req)
-				if err != nil || (resp.StatusCode < 200 || resp.StatusCode >= 300) {
-					if i == maxRetries-1 {
-						slog.Error("http transport send failed", slog.Any("error", err))
-						return
-					}
-					time.Sleep(delay * time.Duration(math.Pow(2, float64(i)))) // exponential backoff
-					continue
-				}
-				defer func() { _ = resp.Body.Close() }()
-
-				// reset batchData
-				d.batchData = d.batchData[:0]
-				break
-			}
-		}()
-
-		wg.Wait()
+		resp, err := client.Do(req)
+		status := 0
+		if resp != nil {
+			status = resp.StatusCode
+			_ = resp.Body.Close()
+		}
+		if err == nil && status >= 200 && status < 300 {
+			return nil
+		}
+		if i == maxRetries-1 {
+			slog.Error("http transport send failed", slog.Any("error", err), slog.Int("status", status))
+			return nil
+		}
+		time.Sleep(delay * time.Duration(math.Pow(2, float64(i)))) // exponential backoff
 	}
 
 	return nil
